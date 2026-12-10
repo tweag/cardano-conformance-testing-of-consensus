@@ -263,6 +263,122 @@ workflow. For example, users are free to run the entire test suite by looping
 over the output of `testgen list-classes`.
 
 
+#### Black-Box Limitations of the Test Suite
+
+The test properties were originally written against a `StateView` populated
+from *inside* `cardano-node`. The `runner` only sees the NUT from the outside,
+so it can only observe:
+
+- the NUT's selected tip (via node-to-node ChainSync), from which it
+  reconstructs `svSelectedChain` and `svTipBlock` using the block tree as an
+  oracle;
+- whatever its own simulated peers' servers observe (connections, messages
+  sent).
+
+It *cannot* populate:
+
+- `svPeerSimulatorResults`: the outcomes of the NUT's ChainSync/BlockFetch
+  *clients*, including the exception (`ExceededTimeLimit`, `EmptyBucket`,
+  `DensityTooLow`, ...) with which the NUT disconnected a peer;
+- `svTrace`: the NUT's internal trace events.
+
+Only four tests avoid both fields today:
+`Uniform.LoeStalling`, `LongRangeAttack.WithOneAdversary`, and
+`Rollback.{CanRollback, CannotRollback}`.
+
+Any test that runs with a workaround that weakens its property sets the
+`DEGRADED` exit bit (see [Exit Codes](#exit-codes)).
+
+##### Missing Runner Behaviour: Disconnect Recording
+
+*Package: `cardano-node`.*
+
+The `runner` does not yet record what its simulated peers can observe
+directly: that the NUT closed the connection to them. In
+`MiniProtocols.peerSimServer`, the result of `runPeer` (and of the mux
+connection) is currently discarded. Instead, catch it and record a
+`PeerSimulatorResult` for that peer. Connections closed after the scheduler
+finishes (i.e. when the runner tears down the servers) must not be recorded;
+a "test over" flag set before `uninterruptibleCancel` handles this.
+
+The servers know *that* a peer was disconnected, but not *why*. The recorded
+exception is therefore a placeholder, defined in `ouroboros-consensus` next to
+`StateView`:
+
+```haskell
+data UnknownDisconnectReason = UnknownDisconnectReason
+  deriving (Show, Exception)
+```
+
+This makes `collectDisconnectedPeers` work as-is. It also makes "must *not*
+disconnect" checks (`exceptionsByComponent ... == []`) exact. Since it
+records real observations, it does **not** degrade a test.
+
+##### Workaround A: Reason-Agnostic Disconnect Checks
+
+*Package: `ouroboros-consensus`.*
+
+Properties that match on the exception the NUT raised (e.g.
+`[EmptyBucket]`) are relaxed so that a disconnect whose reason is unknown
+counts as a match. They then only check *which* peers were disconnected and
+*whether* that happened. Every such test already decides from its
+configuration whether a disconnect is expected (`mustTimeout`, LoP on/off,
+...), so the check remains meaningful, but a disconnect for the wrong reason
+would pass. Tests that accept an unknown reason are **`DEGRADED`**.
+
+The properties are not told whether they run in white-box or black-box mode;
+the data tells them, via the `UnknownDisconnectReason` placeholder:
+
+```haskell
+-- | Check that an exception satisfies the predicate. An unknown reason is
+-- accepted, but marks the property as degraded.
+matchesReason :: (SomeException -> Bool) -> SomeException -> Property
+matchesReason p e
+  | Just UnknownDisconnectReason <- fromException e =
+      label "DEGRADED" (property True)
+  | otherwise = property (p e)
+```
+
+Exact matches like `[fromException -> Just EmptyBucket]` become "exactly one
+exception, which `matchesReason isEmptyBucket`". This needs no new plumbing:
+`StateView` and the type of `ctProperty` are unchanged. `cardano-node`'s
+in-process runs never produce `UnknownDisconnectReason`, so white-box runs
+keep their exact semantics. `DEGRADED` is set only when a property actually
+accepts an unknown reason; properties expecting no disconnects never inspect
+the placeholder.
+
+##### Workaround B: Server-Side Header Trace
+
+*Package: `cardano-node`.*
+
+Our ChainSync servers know every header they send to the NUT. Have them emit
+a synthetic `TraceChainSyncClientEvent peer (TraceDownloadedHeader hdr)` on
+every `MsgRollForward`, and populate `svTrace` with only these events. The
+CSJ property filters for exactly these events, so it runs unchanged. It is
+slightly stricter than the white-box version, since headers that were sent
+but not yet processed are counted. For an upper-bound property, that is a
+safe direction to err in, but it is still a different observation, so the
+test is `DEGRADED`.
+
+##### Failing Tests
+
+| Test(s) | Field forced | Why it fails | Fix | Package(s) | Degraded? |
+|---|---|---|---|---|---|
+| `Uniform.{ServeAdversarialBranches, LeashingAttackStalling, LeashingAttackTimeLimited, BlockFetchLeashingAttack, Downtime}` | `svPeerSimulatorResults` | `collectDisconnectedPeers` checks that no honest peer was disconnected | Disconnect recording | `cardano-node` | No |
+| `GDD.TriggersChainSelection` | `svPeerSimulatorResults` | Expects `[DensityTooLow]` or `[CandidateTooSparse]` from the ChainSync client | Disconnect recording + A | `cardano-node`, `ouroboros-consensus` | Yes |
+| `LoE.{AdversaryDoesNotHitTimeouts, AdversaryHitsTimeouts}` | `svPeerSimulatorResults` | Expects `[]` / `[ExceededTimeLimit]` | Disconnect recording + A (`[]` case needs only disconnect recording) | `cardano-node`, `ouroboros-consensus` | Yes (`AdversaryHitsTimeouts`) |
+| `LoP.{WaitJustEnoughUntilEmpty, WaitTooMuchUntilEmpty, ServeJustFastEnough, ServeTooSlow, DelayAttackSucceeds, DelayAttackFails}` | `svPeerSimulatorResults` | Expects `[]` / `[EmptyBucket]` | Disconnect recording + A (`[]` cases need only disconnect recording) | `cardano-node`, `ouroboros-consensus` | Yes (when a disconnect is expected) |
+| `LoP.WaitBehindForecastHorizon` | `svPeerSimulatorResults` | Expects `[]` | Disconnect recording | `cardano-node` | No |
+| `Timeouts.{DoesTimeout, DoesNotTimeout}` | `svPeerSimulatorResults` | Expects `[]` / `[ExceededTimeLimit]` | Disconnect recording + A (`DoesNotTimeout` needs only disconnect recording) | `cardano-node`, `ouroboros-consensus` | Yes (`DoesTimeout`) |
+| `CSJ.{With,WithNo}Adversaries × {OneScheduleForAllPeers, OneSchedulePerHonestPeer}` | `svTrace` | Counts `TraceDownloadedHeader` events from honest peers | B | `cardano-node` | Yes |
+| `LinkedThreads.ChainSyncKillsBlockFetch` | `svPeerSimulatorResults` | Inspects how the NUT tears down its *own* threads (`AsyncCancelled` in BlockFetch) | None; unsupported in black-box mode | n/a | n/a |
+
+With disconnect recording and workarounds A and B in place, every test except
+`LinkedThreads` runs. `LinkedThreads`
+checks how the NUT tears down its own internal threads, which is inherently
+white-box, so it is not supported in black-box mode.
+
+
 #### Exit Codes
 
 Here we describe the semantics of the `Exit` bit mask enum:
@@ -274,6 +390,7 @@ enum Exit {
   BAD_USAGE = 2,
   TEST_FAILED = 4,
   CONTINUE_SHRINKING = 8,
+  DEGRADED = 16,
 }
 ```
 
@@ -303,6 +420,30 @@ with code `TEST_FAILED`, and produce the minimal test case on stdout.
 When the `CONTINUE_SHRINKING` bit is set in the exit code, the user can
 rerun the `runner` with the new shrink index, in order to continuing searching
 for smaller counterexamples.
+
+The `DEGRADED` bit is set whenever the test that was run had to be weakened
+to work against a black-box NUT (see [Black-Box Limitations of the Test
+Suite](#black-box-limitations-of-the-test-suite)). It is orthogonal to the
+other flags: a `TEST_FAILED | DEGRADED` is still a genuine failure, but clients
+should be wary of a `DEGRADED` (i.e. `SUCCESS | DEGRADED`) result, since the
+weakened property may accept behaviour that the original property would
+reject.
+
+`DEGRADED` is *derived*, not hardcoded per test, through two mechanisms.
+
+**Labels.** The reason-agnostic disconnect checks (workaround A) live in
+`ouroboros-consensus`, which has no access to the `runner`'s state. When
+they accept an `UnknownDisconnectReason`, they attach the well-known label
+`label "DEGRADED"`, and the `runner` checks for it in the labels of the
+QuickCheck `Result`. This needs no new plumbing through the consensus test
+infrastructure, and in white-box runs the label never appears.
+
+**Taint.** The synthetic `svTrace` (workaround B) is built by the `runner`,
+and the CSJ property consumes it unchanged, so there is no place to attach a
+label. Instead, the `runner` wraps the synthetic trace in a lazy thunk that
+sets a per-run flag when forced. After evaluating the property, the `runner`
+reads the flag and masks in `DEGRADED`. Since only CSJ inspects `svTrace`,
+this flags exactly the CSJ tests.
 
 
 ### Alternatives
