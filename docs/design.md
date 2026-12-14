@@ -286,8 +286,8 @@ Only four tests avoid both fields today:
 `Uniform.LoeStalling`, `LongRangeAttack.WithOneAdversary`, and
 `Rollback.{CanRollback, CannotRollback}`.
 
-Any test that runs with a workaround that weakens its property sets the
-`DEGRADED` exit bit (see [Exit Codes](#exit-codes)).
+Any test that runs with a workaround that alters its property exits with
+`DEGRADED_WEAKENED` or `DEGRADED_STRENGTHENED` (see [Exit Codes](#exit-codes)).
 
 ##### Missing Runner Behaviour: Disconnect Recording
 
@@ -324,28 +324,25 @@ counts as a match. They then only check *which* peers were disconnected and
 *whether* that happened. Every such test already decides from its
 configuration whether a disconnect is expected (`mustTimeout`, LoP on/off,
 ...), so the check remains meaningful, but a disconnect for the wrong reason
-would pass. Tests that accept an unknown reason are **`DEGRADED`**.
+would pass. Tests that accept an unknown reason are **`DEGRADED_WEAKENED`**.
 
 The properties are not told whether they run in white-box or black-box mode;
 the data tells them, via the `UnknownDisconnectReason` placeholder:
 
 ```haskell
 -- | Check that an exception satisfies the predicate. An unknown reason is
--- accepted, but marks the property as degraded.
-matchesReason :: (SomeException -> Bool) -> SomeException -> Property
+-- accepted.
+matchesReason :: (SomeException -> Bool) -> SomeException -> Bool
 matchesReason p e
-  | Just UnknownDisconnectReason <- fromException e =
-      label "DEGRADED" (property True)
-  | otherwise = property (p e)
+  | Just UnknownDisconnectReason <- fromException e = True
+  | otherwise = p e
 ```
 
 Exact matches like `[fromException -> Just EmptyBucket]` become "exactly one
 exception, which `matchesReason isEmptyBucket`". This needs no new plumbing:
 `StateView` and the type of `ctProperty` are unchanged. `cardano-node`'s
 in-process runs never produce `UnknownDisconnectReason`, so white-box runs
-keep their exact semantics. `DEGRADED` is set only when a property actually
-accepts an unknown reason; properties expecting no disconnects never inspect
-the placeholder.
+keep their exact semantics. Degradation is detected by the `runner`, not here.
 
 ##### Workaround B: Server-Side Header Trace
 
@@ -356,9 +353,7 @@ a synthetic `TraceChainSyncClientEvent peer (TraceDownloadedHeader hdr)` on
 every `MsgRollForward`, and populate `svTrace` with only these events. The
 CSJ property filters for exactly these events, so it runs unchanged. It is
 slightly stricter than the white-box version, since headers that were sent
-but not yet processed are counted. For an upper-bound property, that is a
-safe direction to err in, but it is still a different observation, so the
-test is `DEGRADED`.
+but not yet processed are counted, so the test is `DEGRADED_STRENGTHENED`.
 
 ##### Failing Tests
 
@@ -390,7 +385,8 @@ enum Exit {
   BAD_USAGE = 2,
   TEST_FAILED = 4,
   CONTINUE_SHRINKING = 8,
-  DEGRADED = 16,
+  DEGRADED_STRENGTHENED = 16,
+  DEGRADED_WEAKENED = 17,
 }
 ```
 
@@ -421,29 +417,26 @@ When the `CONTINUE_SHRINKING` bit is set in the exit code, the user can
 rerun the `runner` with the new shrink index, in order to continuing searching
 for smaller counterexamples.
 
-The `DEGRADED` bit is set whenever the test that was run had to be weakened
-to work against a black-box NUT (see [Black-Box Limitations of the Test
-Suite](#black-box-limitations-of-the-test-suite)). It is orthogonal to the
-other flags: a `TEST_FAILED | DEGRADED` is still a genuine failure, but clients
-should be wary of a `DEGRADED` (i.e. `SUCCESS | DEGRADED`) result, since the
-weakened property may accept behaviour that the original property would
-reject.
+A `DEGRADED_*` value is set when the test had to be altered to run against a
+black-box NUT (see [Black-Box Limitations of the Test
+Suite](#black-box-limitations-of-the-test-suite)):
 
-`DEGRADED` is *derived*, not hardcoded per test, through two mechanisms.
+- `DEGRADED_WEAKENED` (workaround A): failures are genuine; passes may not be.
+- `DEGRADED_STRENGTHENED` (workaround B): passes are genuine; failures may not
+  be.
 
-**Labels.** The reason-agnostic disconnect checks (workaround A) live in
-`ouroboros-consensus`, which has no access to the `runner`'s state. When
-they accept an `UnknownDisconnectReason`, they attach the well-known label
-`label "DEGRADED"`, and the `runner` checks for it in the labels of the
-QuickCheck `Result`. This needs no new plumbing through the consensus test
-infrastructure, and in white-box runs the label never appears.
+If both occur, the result means nothing, so the `runner` exits with
+`INTERNAL_ERROR`: the test itself is faulty.
 
-**Taint.** The synthetic `svTrace` (workaround B) is built by the `runner`,
-and the CSJ property consumes it unchanged, so there is no place to attach a
-label. Instead, the `runner` wraps the synthetic trace in a lazy thunk that
-sets a per-run flag when forced. After evaluating the property, the `runner`
-reads the flag and masks in `DEGRADED`. Since only CSJ inspects `svTrace`,
-this flags exactly the CSJ tests.
+**Taint.** The `runner` wraps each value it fabricates (the
+`UnknownDisconnectReason` placeholders and the synthetic `svTrace`) in a thunk
+that sets a flag when forced, and sets the corresponding `DEGRADED_*` value
+afterwards. Thus only properties that inspect a disconnect reason, or
+`svTrace`, are degraded. The flags live outside QuickCheck, so they are
+unaffected by `conjoin` dropping labels.
+
+Forcing a placeholder for any other reason (e.g. `show`) spuriously degrades
+the test, but never hides a real degradation.
 
 
 ### Alternatives
@@ -463,6 +456,13 @@ preclude the possibility of implementing this.
   conceptually clearer to have a peer whose sole job is to collect data.
   For example, in the case of an empty point schedule it is clear that the
   downstream peer would still get the correct state.
+
+* Should we test for spurious degradation? We could record each test's
+  expected degradation on its `ConformanceTest`, and check over `allTheTests`
+  that no test sets a flag it didn't declare. The `runner` reads the flags in
+  an outermost `callback (PostTest NotCounterexample ...)`, before QuickCheck
+  shows the counterexample. (QuickCheck's shrinking is disabled; we shrink via
+  `ShrinkIndex`.)
 
 ## Implementation Plan
 
