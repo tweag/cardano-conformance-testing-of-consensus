@@ -272,7 +272,7 @@ so it can only observe:
 - the NUT's selected tip (via node-to-node ChainSync), from which it
   reconstructs `svSelectedChain` and `svTipBlock` using the block tree as an
   oracle;
-- whatever its own simulated peers' servers observe (connections, messages
+- whatever its own simulated peers' servers observe (e.g. connections and messages
   sent).
 
 It *cannot* populate:
@@ -296,9 +296,9 @@ Any test that runs with a workaround that alters its property exits with
 The `runner` does not yet record what its simulated peers can observe
 directly: that the NUT closed the connection to them. In
 `MiniProtocols.peerSimServer`, the result of `runPeer` (and of the mux
-connection) is currently discarded. Instead, catch it and record a
+connection) is currently discarded. Instead, `runPeer` catches it and record a
 `PeerSimulatorResult` for that peer. Connections closed after the scheduler
-finishes (i.e. when the runner tears down the servers) must not be recorded;
+finishes (i.e. when the runner tears down the servers) are not recorded;
 a "test over" flag set before `uninterruptibleCancel` handles this.
 
 The servers know *that* a peer was disconnected, but not *why*. The recorded
